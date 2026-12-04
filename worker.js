@@ -15,7 +15,7 @@ export default {
     };
     const out = (reply) => new Response(JSON.stringify({reply}), {headers: cors});
     if (req.method === "OPTIONS") return new Response(null, {headers: cors});
-    if (req.method !== "POST") return out("QYAARO server chal raha hai.");
+    if (req.method !== "POST") return out("QYAARO server chal raha hai. (worker v9)");
     if (!ALLOWED.includes(origin)) return new Response(JSON.stringify({reply: "Ye site allowed nahi hai."}), {status: 403, headers: cors});
     if (!env.GROQ_KEY) return out("Error: GROQ_KEY secret nahi mila.");
 
@@ -77,6 +77,25 @@ export default {
       throw new Error(model + " [" + r.status + "]: " + String(j.error?.message || "khali").slice(0, 70));
     }
 
+    if (body.stream === true) {
+      // Jawab likhte-likhte bhejo (streaming). Model ek-ek karke try hote hain.
+      const serrs = [];
+      for (const model of candidates.slice(0, 3)) {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 12000);
+        try {
+          const r = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+            method: "POST", signal: ctrl.signal,
+            headers: {"Content-Type": "application/json", ...auth},
+            body: JSON.stringify({model, max_tokens: 900, stream: true, messages: [{role: "system", content: system}, ...history]})
+          });
+          clearTimeout(timer);
+          if (r.ok && r.body) return new Response(r.body, {headers: {...cors, "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache"}});
+          serrs.push(model + " [" + r.status + "]");
+        } catch (e) { clearTimeout(timer); serrs.push(model + ": " + (e.name === "AbortError" ? "timeout" : e.message)); }
+      }
+      return out("Abhi jawab nahi mil paya. Detail: " + serrs.join(" | ").slice(0, 300));
+    }
     const errs = [];
     // Pehle sabse achha model, na chale to baaki ek saath.
     try { return out(await ask(candidates[0])); } catch (e) { errs.push(e.message); }
