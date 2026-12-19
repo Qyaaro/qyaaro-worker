@@ -1,108 +1,139 @@
-// Model list ko kuch der yaad rakho (har message par dobara na maangna pade).
-let MODEL_CACHE = {at: 0, ids: []};
+// QYAARO Worker v11 — text chat (auto model discovery) + photo/vision support
+// Secret needed: GROQ_KEY (Settings > Variables and Secrets on the Worker)
+
+const ALLOWED_ORIGINS = [
+  "https://qyaaro.github.io",
+  "https://reliable-tarsier-fdbc17.netlify.app"
+];
+
+const TEXT_SKIP = /whisper|guard|tts|moderation|speech/i;
+const TEXT_PREF = [/70b/, /120b/, /versatile/, /gpt-oss/, /qwen/, /llama/];
+// Groq par vision (photo samajhne wala) model badalte rehte hain, isliye list se pehla jo available ho wahi use karo
+const VISION_PREF = [
+  "qwen/qwen3.8-27b",
+  "qwen/qwen3.6-27b",
+  "meta-llama/llama-4-scout-17b-16e-instruct",
+  "meta-llama/llama-4-maverick-17b-128e-instruct"
+];
+
+let modelCache = { all: null, at: 0 };
+
+function corsHeaders(origin) {
+  const allow = ALLOWED_ORIGINS.includes(origin) ? origin : "";
+  return {
+    "Access-Control-Allow-Origin": allow || "null",
+    "Access-Control-Allow-Methods": "POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+    "Vary": "Origin"
+  };
+}
+
+function json(obj, status, cors) {
+  return new Response(JSON.stringify(obj), { status, headers: { ...cors, "Content-Type": "application/json" } });
+}
+
+async function listModels(env) {
+  try {
+    const r = await fetch("https://api.groq.com/openai/v1/models", {
+      headers: { Authorization: "Bearer " + env.GROQ_KEY }
+    });
+    if (!r.ok) return [];
+    const j = await r.json();
+    if (!j || !Array.isArray(j.data)) return [];
+    return j.data.filter(function (m) { return m.active !== false; }).map(function (m) { return m.id; });
+  } catch (e) { return []; }
+}
+
+async function refreshCache(env) {
+  if (modelCache.all && Date.now() - modelCache.at < 10 * 60 * 1000) return;
+  modelCache.all = await listModels(env);
+  modelCache.at = Date.now();
+}
+
+async function pickTextModel(env) {
+  await refreshCache(env);
+  const ids = (modelCache.all || []).filter(function (id) { return !TEXT_SKIP.test(id); });
+  for (let i = 0; i < TEXT_PREF.length; i++) {
+    const hit = ids.find(function (id) { return TEXT_PREF[i].test(id); });
+    if (hit) return hit;
+  }
+  return ids[0] || null;
+}
+
+async function pickVisionModel(env) {
+  await refreshCache(env);
+  const ids = modelCache.all || [];
+  for (let i = 0; i < VISION_PREF.length; i++) { if (ids.includes(VISION_PREF[i])) return VISION_PREF[i]; }
+  // Live list check fail ho jaye to bhi sabse naya jaana-pehchaana vision model try karo
+  return VISION_PREF[0];
+}
+
+function hasImage(messages) {
+  return messages.some(function (m) {
+    return Array.isArray(m.content) && m.content.some(function (p) { return p && p.type === "image_url"; });
+  });
+}
+
+async function safeText(r) { try { return await r.text(); } catch (e) { return ""; } }
 
 export default {
-  async fetch(req, env) {
-    // Sirf ye sites Q-AI se baat kar sakti hain.
-    const ALLOWED = ["https://qyaaro.github.io", "https://reliable-tarsier-fdbc17.netlify.app"];
-    const origin = req.headers.get("Origin") || "";
-    const cors = {
-      "Access-Control-Allow-Origin": ALLOWED.includes(origin) ? origin : ALLOWED[0],
-      "Access-Control-Allow-Headers": "Content-Type",
-      "Access-Control-Allow-Methods": "POST, OPTIONS",
-      "Vary": "Origin",
-      "Content-Type": "application/json"
-    };
-    const out = (reply) => new Response(JSON.stringify({reply}), {headers: cors});
-    if (req.method === "OPTIONS") return new Response(null, {headers: cors});
-    if (req.method !== "POST") return out("QYAARO server chal raha hai. (worker v9)");
-    if (!ALLOWED.includes(origin)) return new Response(JSON.stringify({reply: "Ye site allowed nahi hai."}), {status: 403, headers: cors});
-    if (!env.GROQ_KEY) return out("Error: GROQ_KEY secret nahi mila.");
+  async fetch(request, env) {
+    const origin = request.headers.get("Origin") || "";
+    const cors = corsHeaders(origin);
+
+    if (request.method === "OPTIONS") return new Response(null, { headers: cors });
+    if (!ALLOWED_ORIGINS.includes(origin)) return json({ reply: "Ye site allowed nahi hai." }, 403, cors);
+    if (request.method !== "POST") return json({ reply: "Method not allowed." }, 405, cors);
+    if (!env.GROQ_KEY) return json({ reply: "Server set up nahi hai (GROQ_KEY missing)." }, 500, cors);
 
     let body;
-    try { body = await req.json(); } catch (e) { return out("Error: bad request."); }
-    // System prompt lamba ho sakta hai (persona + niyam), isliye limit badi rakhi hai.
-    const system = String(body.system || "").slice(0, 12000);
-    const history = (Array.isArray(body.messages) ? body.messages : [])
-      .filter(m => m && typeof m.content === "string" && m.content.trim())
-      .slice(-20)
-      .map(m => ({
-        role: m.role === "assistant" ? "assistant" : "user",
-        content: m.content.slice(0, 4000)
-      }));
-    if (!history.length) return out("Error: koi message nahi mila.");
+    try { body = await request.json(); } catch (e) { return json({ reply: "Galat request bheji gayi." }, 400, cors); }
 
-    const auth = {"Authorization": "Bearer " + env.GROQ_KEY};
+    const system = typeof body.system === "string" ? body.system.slice(0, 12000) : "";
+    const messages = Array.isArray(body.messages) ? body.messages : null;
+    if (!messages || !messages.length) return json({ reply: "Khali sandesh." }, 400, cors);
 
-    // Groq se aaj ke chalne wale chat models ki list lo.
-    let ids = MODEL_CACHE.ids;
-    if (!ids.length || Date.now() - MODEL_CACHE.at > 10 * 60 * 1000) {
-      try {
-        const r = await fetch("https://api.groq.com/openai/v1/models", {headers: auth, signal: AbortSignal.timeout(6000)});
-        const j = await r.json();
-        const fresh = (j.data || []).filter(m => m.active !== false).map(m => m.id);
-        if (fresh.length) { ids = fresh; MODEL_CACHE = {at: Date.now(), ids: fresh}; }
-      } catch (e) {
-        if (!ids.length) return out("Groq models list nahi mili: " + e.message);
+    const wantsVision = hasImage(messages);
+    const model = wantsVision ? await pickVisionModel(env) : await pickTextModel(env);
+    if (!model) return json({ reply: "Abhi koi model available nahi hai, thodi der baad try karo." }, 503, cors);
+
+    const payload = {
+      model: model,
+      messages: [{ role: "system", content: system }].concat(messages),
+      temperature: 0.8,
+      max_completion_tokens: wantsVision ? 1024 : 1536,
+      top_p: 1,
+      stream: !!body.stream
+    };
+
+    let upstream;
+    try {
+      upstream = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer " + env.GROQ_KEY },
+        body: JSON.stringify(payload)
+      });
+    } catch (e) {
+      return json({ reply: "Connection error: " + e.message }, 502, cors);
+    }
+
+    if (body.stream) {
+      if (!upstream.ok || !upstream.body) {
+        const t = await safeText(upstream);
+        return json({ reply: "Groq error (" + upstream.status + "): " + t.slice(0, 200) }, 200, cors);
       }
+      return new Response(upstream.body, {
+        status: 200,
+        headers: { ...cors, "Content-Type": "text/event-stream", "Cache-Control": "no-cache" }
+      });
     }
 
-    const bad = /whisper|guard|tts|orpheus|playai|embed|safeguard|compound|distil-whisper|transcri|vision-only/i;
-    const chat = ids.filter(id => !bad.test(id));
-    // Pasand ka order: pehle bade aur samajhdaar models, phir chhote.
-    const prefer = [/70b|120b|large|versatile|maverick|kimi/i, /gpt-oss/i, /qwen/i, /llama/i];
-    const ranked = [...chat].sort((a, b) => {
-      const ra = prefer.findIndex(p => p.test(a)), rb = prefer.findIndex(p => p.test(b));
-      return (ra < 0 ? 99 : ra) - (rb < 0 ? 99 : rb);
-    });
-    const candidates = ranked.slice(0, 4);
-    if (!candidates.length) return out("Groq par koi chat model nahi mila. Models: " + ids.join(", ").slice(0, 200));
-
-    async function ask(model) {
-      let r;
-      try {
-        r = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-          method: "POST",
-          signal: AbortSignal.timeout(12000),
-          headers: {"Content-Type": "application/json", ...auth},
-          body: JSON.stringify({model, max_tokens: 700, messages: [{role: "system", content: system}, ...history]})
-        });
-      } catch (e) {
-        throw new Error(model + ": " + (e.name === "TimeoutError" ? "timeout" : e.message));
-      }
-      const j = await r.json().catch(() => ({}));
-      let text = j.choices?.[0]?.message?.content || "";
-      text = text.replace(/<think>[\s\S]*?<\/think>/g, "").trim();
-      if (text) return text;
-      throw new Error(model + " [" + r.status + "]: " + String(j.error?.message || "khali").slice(0, 70));
+    const data = await upstream.json().catch(function () { return null; });
+    if (!upstream.ok || !data) {
+      const t = data ? JSON.stringify(data).slice(0, 200) : await safeText(upstream);
+      return json({ reply: "Groq error (" + upstream.status + "): " + t }, 200, cors);
     }
-
-    if (body.stream === true) {
-      // Jawab likhte-likhte bhejo (streaming). Model ek-ek karke try hote hain.
-      const serrs = [];
-      for (const model of candidates.slice(0, 3)) {
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), 12000);
-        try {
-          const r = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-            method: "POST", signal: ctrl.signal,
-            headers: {"Content-Type": "application/json", ...auth},
-            body: JSON.stringify({model, max_tokens: 900, stream: true, messages: [{role: "system", content: system}, ...history]})
-          });
-          clearTimeout(timer);
-          if (r.ok && r.body) return new Response(r.body, {headers: {...cors, "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache"}});
-          serrs.push(model + " [" + r.status + "]");
-        } catch (e) { clearTimeout(timer); serrs.push(model + ": " + (e.name === "AbortError" ? "timeout" : e.message)); }
-      }
-      return out("Abhi jawab nahi mil paya. Detail: " + serrs.join(" | ").slice(0, 300));
-    }
-    const errs = [];
-    // Pehle sabse achha model, na chale to baaki ek saath.
-    try { return out(await ask(candidates[0])); } catch (e) { errs.push(e.message); }
-    if (candidates.length > 1) {
-      try { return out(await Promise.any(candidates.slice(1).map(ask))); }
-      catch (agg) { (agg.errors || [agg]).forEach(e => errs.push(e.message)); }
-    }
-    return out("Abhi jawab nahi mil paya. Detail: " + errs.join(" | ").slice(0, 400));
+    const text = data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
+    return json({ reply: text || "Khali jawab aaya (code " + upstream.status + ")." }, 200, cors);
   }
 };
