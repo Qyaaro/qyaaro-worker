@@ -12,21 +12,14 @@ const TEXT_SKIP = /whisper|guard|tts|moderation|speech|prompt-guard|orpheus/i;
 const TEXT_PREF = [
   /qwen3\.8-27b/i,           // Strong reasoning + tools
   /gpt-oss-120b/i,           // Strong general
-  /llama-3\.3-70b-versatile/i,
   /gpt-oss-20b/i,
-  /qwen3-32b/i,
-  /llama-4-maverick/i,
-  /llama-4-scout/i,
-  /70b/,
-  /120b/,
-  /qwen/,
-  /llama/
+  /120b/,                    // koi naya *-120b model aaye to use pakad le
+  /qwen/,                    // koi naya qwen model aaye to use pakad le
+  /llama/                    // koi naya llama model aaye to use pakad le
 ];
 
 // Vision-capable models (photo samajhne wale) — priority order
 const VISION_PREF = [
-  "meta-llama/llama-4-scout-17b-16e-instruct",
-  "meta-llama/llama-4-maverick-17b-128e-instruct",
   "qwen/qwen3.8-27b"
 ];
 
@@ -82,7 +75,7 @@ async function pickVisionModel(env) {
   }
   // Fallback: koi bhi available vision-ish model
   const fallback = ids.find(function (id) {
-    return /llama-4|vision|scout|maverick|qwen3\.8/i.test(id);
+    return /vision|qwen3\.8/i.test(id);
   });
   return fallback || VISION_PREF[0];
 }
