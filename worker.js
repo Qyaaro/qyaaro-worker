@@ -1,4 +1,4 @@
-// QYAARO Worker v11 — text chat (auto model discovery) + photo/vision support
+// QYAARO Worker v12 — better models + vision + stronger fallbacks
 // Secret needed: GROQ_KEY (Settings > Variables and Secrets on the Worker)
 
 const ALLOWED_ORIGINS = [
@@ -6,14 +6,28 @@ const ALLOWED_ORIGINS = [
   "https://reliable-tarsier-fdbc17.netlify.app"
 ];
 
-const TEXT_SKIP = /whisper|guard|tts|moderation|speech/i;
-const TEXT_PREF = [/70b/, /120b/, /versatile/, /gpt-oss/, /qwen/, /llama/];
-// Groq par vision (photo samajhne wala) model badalte rehte hain, isliye list se pehla jo available ho wahi use karo
+const TEXT_SKIP = /whisper|guard|tts|moderation|speech|prompt-guard|orpheus/i;
+
+// Priority order for text models (best first)
+const TEXT_PREF = [
+  /qwen3\.8-27b/i,           // Strong reasoning + tools
+  /gpt-oss-120b/i,           // Strong general
+  /llama-3\.3-70b-versatile/i,
+  /gpt-oss-20b/i,
+  /qwen3-32b/i,
+  /llama-4-maverick/i,
+  /llama-4-scout/i,
+  /70b/,
+  /120b/,
+  /qwen/,
+  /llama/
+];
+
+// Vision-capable models (photo samajhne wale) — priority order
 const VISION_PREF = [
-  "qwen/qwen3.8-27b",
-  "qwen/qwen3.6-27b",
   "meta-llama/llama-4-scout-17b-16e-instruct",
-  "meta-llama/llama-4-maverick-17b-128e-instruct"
+  "meta-llama/llama-4-maverick-17b-128e-instruct",
+  "qwen/qwen3.8-27b"
 ];
 
 let modelCache = { all: null, at: 0 };
@@ -45,7 +59,7 @@ async function listModels(env) {
 }
 
 async function refreshCache(env) {
-  if (modelCache.all && Date.now() - modelCache.at < 10 * 60 * 1000) return;
+  if (modelCache.all && Date.now() - modelCache.at < 8 * 60 * 1000) return;
   modelCache.all = await listModels(env);
   modelCache.at = Date.now();
 }
@@ -63,9 +77,14 @@ async function pickTextModel(env) {
 async function pickVisionModel(env) {
   await refreshCache(env);
   const ids = modelCache.all || [];
-  for (let i = 0; i < VISION_PREF.length; i++) { if (ids.includes(VISION_PREF[i])) return VISION_PREF[i]; }
-  // Live list check fail ho jaye to bhi sabse naya jaana-pehchaana vision model try karo
-  return VISION_PREF[0];
+  for (let i = 0; i < VISION_PREF.length; i++) {
+    if (ids.includes(VISION_PREF[i])) return VISION_PREF[i];
+  }
+  // Fallback: koi bhi available vision-ish model
+  const fallback = ids.find(function (id) {
+    return /llama-4|vision|scout|maverick|qwen3\.8/i.test(id);
+  });
+  return fallback || VISION_PREF[0];
 }
 
 function hasImage(messages) {
@@ -89,7 +108,7 @@ export default {
     let body;
     try { body = await request.json(); } catch (e) { return json({ reply: "Galat request bheji gayi." }, 400, cors); }
 
-    const system = typeof body.system === "string" ? body.system.slice(0, 12000) : "";
+    const system = typeof body.system === "string" ? body.system.slice(0, 14000) : "";
     const messages = Array.isArray(body.messages) ? body.messages : null;
     if (!messages || !messages.length) return json({ reply: "Khali sandesh." }, 400, cors);
 
@@ -100,9 +119,9 @@ export default {
     const payload = {
       model: model,
       messages: [{ role: "system", content: system }].concat(messages),
-      temperature: 0.8,
-      max_completion_tokens: wantsVision ? 1024 : 1536,
-      top_p: 1,
+      temperature: 0.75,
+      max_completion_tokens: wantsVision ? 1280 : 2048,
+      top_p: 0.95,
       stream: !!body.stream
     };
 
@@ -120,7 +139,7 @@ export default {
     if (body.stream) {
       if (!upstream.ok || !upstream.body) {
         const t = await safeText(upstream);
-        return json({ reply: "Groq error (" + upstream.status + "): " + t.slice(0, 200) }, 200, cors);
+        return json({ reply: "Groq error (" + upstream.status + "): " + t.slice(0, 220) }, 200, cors);
       }
       return new Response(upstream.body, {
         status: 200,
@@ -130,7 +149,7 @@ export default {
 
     const data = await upstream.json().catch(function () { return null; });
     if (!upstream.ok || !data) {
-      const t = data ? JSON.stringify(data).slice(0, 200) : await safeText(upstream);
+      const t = data ? JSON.stringify(data).slice(0, 220) : await safeText(upstream);
       return json({ reply: "Groq error (" + upstream.status + "): " + t }, 200, cors);
     }
     const text = data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
