@@ -1,5 +1,5 @@
-// QYAARO Worker v12 — better models + vision + stronger fallbacks
-// Secret needed: GROQ_KEY (Settings > Variables and Secrets on the Worker)
+// QYAARO Worker v13 — models + vision + Tavily web search
+// Secrets: GROQ_KEY, TAVILY_KEY (optional but needed for search)
 
 const ALLOWED_ORIGINS = [
   "https://qyaaro.github.io",
@@ -8,20 +8,21 @@ const ALLOWED_ORIGINS = [
 
 const TEXT_SKIP = /whisper|guard|tts|moderation|speech|prompt-guard|orpheus/i;
 
-// Priority order for text models (best first)
 const TEXT_PREF = [
-  /qwen3\.8-27b/i,           // Strong reasoning + tools
-  /gpt-oss-120b/i,           // Strong general
+  /qwen3\.8-27b/i,
+  /gpt-oss-120b/i,
   /gpt-oss-20b/i,
-  /120b/,                    // koi naya *-120b model aaye to use pakad le
-  /qwen/,                    // koi naya qwen model aaye to use pakad le
-  /llama/                    // koi naya llama model aaye to use pakad le
+  /120b/,
+  /qwen/,
+  /llama/
 ];
 
-// Vision-capable models (photo samajhne wale) — priority order
 const VISION_PREF = [
   "qwen/qwen3.8-27b"
 ];
+
+// Hinglish + English triggers for live web search
+const NEED_SEARCH = /\b(aaj|aajkal|abhi|latest|news|headline|price|rate|score|match|weather|mausam|stock|share|gold|petrol|diesel|dollar|usd|inr|election|result|kitna|kab|current|today|tomorrow|kal|sasta|mehnga|update|trending|live|scorecard|ipl|world cup|cricket|football|sensex|nifty|bitcoin|crypto|who won|kya hua|kya chal raha)\b/i;
 
 let modelCache = { all: null, at: 0 };
 
@@ -36,7 +37,10 @@ function corsHeaders(origin) {
 }
 
 function json(obj, status, cors) {
-  return new Response(JSON.stringify(obj), { status, headers: { ...cors, "Content-Type": "application/json" } });
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: { ...cors, "Content-Type": "application/json" }
+  });
 }
 
 async function listModels(env) {
@@ -48,7 +52,9 @@ async function listModels(env) {
     const j = await r.json();
     if (!j || !Array.isArray(j.data)) return [];
     return j.data.filter(function (m) { return m.active !== false; }).map(function (m) { return m.id; });
-  } catch (e) { return []; }
+  } catch (e) {
+    return [];
+  }
 }
 
 async function refreshCache(env) {
@@ -73,10 +79,7 @@ async function pickVisionModel(env) {
   for (let i = 0; i < VISION_PREF.length; i++) {
     if (ids.includes(VISION_PREF[i])) return VISION_PREF[i];
   }
-  // Fallback: koi bhi available vision-ish model
-  const fallback = ids.find(function (id) {
-    return /vision|qwen3\.8/i.test(id);
-  });
+  const fallback = ids.find(function (id) { return /vision|qwen3\.8/i.test(id); });
   return fallback || VISION_PREF[0];
 }
 
@@ -86,7 +89,56 @@ function hasImage(messages) {
   });
 }
 
-async function safeText(r) { try { return await r.text(); } catch (e) { return ""; } }
+function lastUserText(messages) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role !== "user") continue;
+    if (typeof m.content === "string") return m.content;
+    if (Array.isArray(m.content)) {
+      const t = m.content.filter(function (p) { return p && p.type === "text"; }).map(function (p) { return p.text || ""; }).join(" ");
+      return t;
+    }
+  }
+  return "";
+}
+
+function needsWebSearch(text) {
+  if (!text || text.length < 3) return false;
+  if (text.length > 500) return false; // long pastes usually not search
+  return NEED_SEARCH.test(text);
+}
+
+async function tavilySearch(query, apiKey) {
+  try {
+    const r = await fetch("https://api.tavily.com/search", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        api_key: apiKey,
+        query: query.slice(0, 300),
+        search_depth: "basic",
+        max_results: 5,
+        include_answer: false
+      })
+    });
+    if (!r.ok) return "";
+    const j = await r.json();
+    const results = (j && j.results) || [];
+    if (!results.length) return "";
+    return results.slice(0, 5).map(function (item, i) {
+      const title = item.title || "";
+      const url = item.url || "";
+      const content = (item.content || "").slice(0, 280);
+      return (i + 1) + ". " + title + "\n" + content + (url ? "\nSource: " + url : "");
+    }).join("\n\n");
+  } catch (e) {
+    return "";
+  }
+}
+
+async function safeText(r) {
+  try { return await r.text(); } catch (e) { return ""; }
+}
 
 export default {
   async fetch(request, env) {
@@ -99,11 +151,22 @@ export default {
     if (!env.GROQ_KEY) return json({ reply: "Server set up nahi hai (GROQ_KEY missing)." }, 500, cors);
 
     let body;
-    try { body = await request.json(); } catch (e) { return json({ reply: "Galat request bheji gayi." }, 400, cors); }
+    try { body = await request.json(); } catch (e) {
+      return json({ reply: "Galat request bheji gayi." }, 400, cors);
+    }
 
-    const system = typeof body.system === "string" ? body.system.slice(0, 14000) : "";
+    let system = typeof body.system === "string" ? body.system.slice(0, 14000) : "";
     const messages = Array.isArray(body.messages) ? body.messages : null;
     if (!messages || !messages.length) return json({ reply: "Khali sandesh." }, 400, cors);
+
+    // --- Web search (Tavily) ---
+    const userText = lastUserText(messages);
+    if (env.TAVILY_KEY && needsWebSearch(userText) && !hasImage(messages)) {
+      const found = await tavilySearch(userText, env.TAVILY_KEY);
+      if (found) {
+        system += "\n\n[WEB SEARCH RESULTS — use only if relevant; answer in Hinglish; short; mention source if useful]\n" + found;
+      }
+    }
 
     const wantsVision = hasImage(messages);
     const model = wantsVision ? await pickVisionModel(env) : await pickTextModel(env);
@@ -122,7 +185,10 @@ export default {
     try {
       upstream = await fetch("https://api.groq.com/openai/v1/chat/completions", {
         method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: "Bearer " + env.GROQ_KEY },
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer " + env.GROQ_KEY
+        },
         body: JSON.stringify(payload)
       });
     } catch (e) {
@@ -136,7 +202,11 @@ export default {
       }
       return new Response(upstream.body, {
         status: 200,
-        headers: { ...cors, "Content-Type": "text/event-stream", "Cache-Control": "no-cache" }
+        headers: {
+          ...cors,
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache"
+        }
       });
     }
 
